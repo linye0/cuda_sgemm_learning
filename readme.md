@@ -63,6 +63,6 @@ for (int k = 0; k < BLOCK_SIZE; ++k) val += Ads[ty][k] * Bds[k][tx];
 $$Arithmetic\ Intensity = \frac{Floating\ point\ Operations(FLOPS)}{Memory\ Access(Bytes)}$$
 一般来说这个Memory Access指的是对于DRAM的访存，但是这边我们可以观察到MEM_DRAM的负载其实并不大，所以把这个公式迁移到对于FMA和Shared_mem的分析上面。可以得到我们当前的计算密度值只有0.5，访存两次计算一次，远远还不够，这是当前最需要优化的地方。
 
-# Thread_tiling算法
+### Thread_tiling算法
 
 ![alt text](fig/image-3.png)
