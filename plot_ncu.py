@@ -10,6 +10,21 @@ import numpy as np
 # ================= 配置区域 =================
 INPUT_FILE = 'result/profile_log.csv'
 OUTPUT_FILE = 'result/ncu_analysis.png'
+
+# [新增] 想要绘制的算法列表 (填入 Kernel Short 名字)
+# 对应关系参考：
+#   - 'naive'
+#   - 'shared_mem'
+#   - 'thread_tiling'
+# 
+# 用法：
+#   TARGET_KERNELS = ['naive', 'thread_tiling']  <-- 只画 naive 和 thread_tiling
+#   TARGET_KERNELS = []                          <-- 画所有算法 (默认)
+TARGET_KERNELS = [
+    'naive', 
+    'shared_mem', 
+    'thread_tiling'
+]
 # ===========================================
 
 def parse_ncu_csv(filepath):
@@ -20,10 +35,8 @@ def parse_ncu_csv(filepath):
     with open(filepath, 'r') as f:
         lines = f.readlines()
 
-    # 过滤掉 Nsight 的 Log 信息行
     csv_lines = [line for line in lines if not line.strip().startswith("==")]
     
-    # 查找表头
     header_idx = -1
     for i, line in enumerate(csv_lines):
         if '"Metric Name"' in line and '"Metric Value"' in line:
@@ -38,7 +51,6 @@ def parse_ncu_csv(filepath):
     
     try:
         df = pd.read_csv(io.StringIO(csv_content), thousands=',') 
-        # 强制将 Metric Value 转为数字，遇到 "n/a" 变 NaN
         df['Metric Value'] = pd.to_numeric(df['Metric Value'], errors='coerce')
     except Exception as e:
         print(f"Error parsing CSV: {e}")
@@ -54,7 +66,13 @@ def process_data(df):
 
     df['Grid_X'] = df['Grid Size'].apply(parse_dim)
     df['Block_X'] = df['Block Size'].apply(parse_dim)
+
+    # --- MatrixSize 计算修复 ---
     df['MatrixSize'] = df['Grid_X'] * df['Block_X']
+    tiling_mask = df['Kernel Name'].str.contains('tiling', case=False, na=False)
+    if tiling_mask.any():
+        df.loc[tiling_mask, 'MatrixSize'] = df.loc[tiling_mask, 'Grid_X'] * 128
+    # -------------------------
 
     def clean_name(name):
         name = str(name).split('(')[0]
@@ -62,19 +80,28 @@ def process_data(df):
         return name
     df['Kernel Short'] = df['Kernel Name'].apply(clean_name)
 
-    # --- 核心修改：映射新指标 ---
+    # === [关键修改] 过滤算法 ===
+    if TARGET_KERNELS:
+        # 打印一下当前的过滤目标，方便调试
+        print(f"Applying filter: Only plotting kernels in {TARGET_KERNELS}")
+        
+        # 过滤 DataFrame
+        original_count = len(df)
+        df = df[df['Kernel Short'].isin(TARGET_KERNELS)]
+        new_count = len(df)
+        
+        if df.empty:
+            print(f"Warning: No data left after filtering! Check your kernel names in TARGET_KERNELS.")
+            print(f"Available kernels in CSV: {df['Kernel Short'].unique()}")
+            sys.exit(1)
+    # ==========================
+
     metrics_map = {
         'gpu__time_duration.sum': 'Time_ns',
         'sm__throughput.avg.pct_of_peak_sustained_elapsed': 'SM_Total',
         'gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed': 'Mem_DRAM',
-        
-        # 使用基于指令的 LSU 指标 (Ampere)
         'sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_active': 'Pipe_LSU (Inst)',
-        
-        # FMA 依然可以用 Cycles (如果不行再换 inst)
         'sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active': 'Pipe_FMA (Math)',
-        
-        # 新增：Shared Mem 拥堵程度
         'smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct': 'Stall_MIO (SharedMem)'
     }
     
@@ -95,34 +122,43 @@ def process_data(df):
     return pivot_df
 
 def plot_analysis(df, output_path):
-    sns.set_theme(style="whitegrid")
+    sns.set_theme(style="whitegrid", rc={"axes.grid": True, "grid.linestyle": "--"})
     
-    # 动态检测可用列
+    # 获取过滤后存在的 Kernel，生成颜色盘
+    unique_kernels = sorted(df['Kernel Short'].unique())
+    palette = sns.color_palette("bright", len(unique_kernels))
+    kernel_palette = dict(zip(unique_kernels, palette))
+    
     possible_cols = ['Pipe_LSU (Inst)', 'Pipe_FMA (Math)', 'Stall_MIO (SharedMem)', 'SM_Total', 'Mem_DRAM']
     valid_cols = [c for c in possible_cols if c in df.columns and df[c].notna().any()]
     
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 12), sharex=True)
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(14, 12), sharex=True)
 
-    # --- 图 1: GFLOPS ---
+    # --- Part 1 ---
     if 'GFLOPS' in df.columns and df['GFLOPS'].notna().any():
-        sns.lineplot(data=df, x='MatrixSize', y='GFLOPS', hue='Kernel Short', style='Kernel Short', 
-                     markers=True, linewidth=2.5, ax=ax1)
-        ax1.set_title('Part 1: Performance (GFLOPS)', fontsize=14, fontweight='bold')
+        sns.lineplot(
+            data=df, x='MatrixSize', y='GFLOPS', 
+            hue='Kernel Short', style='Kernel Short', 
+            palette=kernel_palette, markers=True, dashes=False, linewidth=2.5, ax=ax1
+        )
+        ax1.set_title('Part 1: Performance Comparison (GFLOPS)', fontsize=14, fontweight='bold')
         ax1.set_ylabel('GFLOPS', fontsize=12)
-        ax1.legend(loc='upper left')
+        ax1.legend(title='Kernel Version', loc='upper left')
 
-    # --- 图 2: 瓶颈分析 ---
+    # --- Part 2 ---
     if len(valid_cols) > 0:
         df_melt = df.melt(id_vars=['MatrixSize', 'Kernel Short'], value_vars=valid_cols, 
                           var_name='Metric', value_name='Utilization')
         
-        sns.lineplot(data=df_melt, x='MatrixSize', y='Utilization', hue='Metric', style='Kernel Short',
-                     markers=True, linewidth=2.5, ax=ax2)
-        
-        ax2.set_title('Part 2: Pipeline & Bottleneck Analysis', fontsize=14, fontweight='bold', color='darkred')
+        sns.lineplot(
+            data=df_melt, x='MatrixSize', y='Utilization', 
+            hue='Kernel Short', style='Metric',
+            palette=kernel_palette, markers=True, dashes=True, linewidth=2.0, markersize=8, ax=ax2
+        )
+        ax2.set_title('Part 2: Pipeline Analysis (Color=Algorithm, Marker=Metric)', fontsize=14, fontweight='bold', color='darkred')
         ax2.set_ylabel('Utilization / Stall Ratio (%)', fontsize=12)
         ax2.set_ylim(0, 105)
-        ax2.legend(bbox_to_anchor=(1.02, 1), loc='upper left', borderaxespad=0)
+        ax2.legend(bbox_to_anchor=(1.01, 1), loc='upper left', borderaxespad=0, title='Legend')
     else:
         ax2.text(0.5, 0.5, "No Valid Pipeline Data Found", ha='center', va='center')
 
@@ -135,25 +171,5 @@ if __name__ == "__main__":
     df = parse_ncu_csv(INPUT_FILE)
     print("Processing Data...")
     df_clean = process_data(df)
-    
-    # --- 打印数据摘要 ---
-    print("\n--- Pipeline Analysis Summary (Last 5 runs) ---")
-    
-    display_cols = ['MatrixSize', 'Kernel Short']
-    priority = ['GFLOPS', 'Pipe_LSU (Inst)', 'Stall_MIO (SharedMem)', 'Pipe_FMA (Math)', 'SM_Total', 'Mem_DRAM']
-    for m in priority:
-        if m in df_clean.columns:
-            display_cols.append(m)
-            
-    if not df_clean.empty:
-        pd.set_option('display.float_format', lambda x: 'N/A' if pd.isna(x) else '{:.2f}'.format(x))
-        # 强制显示所有列
-        pd.set_option('display.max_columns', None)
-        pd.set_option('display.width', 1000)
-        print(df_clean[display_cols].tail(5).to_string(index=False))
-        
-    else:
-        print("No valid data found.")
-
     print("Generating Plot...")
     plot_analysis(df_clean, OUTPUT_FILE)
