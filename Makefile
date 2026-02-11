@@ -22,8 +22,6 @@ PLOT_SCRIPT = plot_benchmark.py
 SRCS = main.cu matmul.cu
 OBJS = $(patsubst %.cu, $(BUILD_DIR)/%.o, $(SRCS))
 
-
-
 # --- 编译规则 ---
 
 all: $(TARGET)
@@ -73,7 +71,7 @@ NCU_CMD      = sudo env "PATH=$(PATH)" ncu
 NCU_COMMON   = --csv --log-file $(PROFILE_CSV) --force-overwrite \
                --kernel-name-base function \
                --clock-control none \
-               -k "regex:naive|shared|tiling"
+               -k "regex:buffer"
 
 # --- 3. 两种分析模式的指标配置 ---
 
@@ -81,11 +79,15 @@ NCU_COMMON   = --csv --log-file $(PROFILE_CSV) --force-overwrite \
 NCU_FLAGS_BASIC = $(NCU_COMMON) \
     --metrics gpu__time_duration.sum,sm__throughput.avg.pct_of_peak_sustained_elapsed,gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed
 
-# 模式 B: 深度管线分析 (适配 Ampere/WSL2)
-# 1. sm__inst_executed_pipe_lsu: 替代旧的 cycles 指标，统计 LSU 指令吞吐
-# 2. stalled_mio_throttle: 直接检测 Shared Memory 是否造成了拥堵
+# 模式 B: 全能管线分析 (兼容传统 FP32 与 Tensor Core)
+# 1. 基础指标: 时间、SM 吞吐、DRAM 吞吐
+# 2. 传统管线: FMA (CUDA Core 计算)
+# 3. Tensor 管线: Tensor (Tensor Core 计算) - 新增
+# 4. 访存与瓶颈: LSU (搬运)、MIO Throttle (Shared Mem 拥堵)
+# 模式 B: 深度管线分析 (修正版)
 NCU_FLAGS_PIPE = $(NCU_COMMON) \
-    --metrics gpu__time_duration.sum,sm__throughput.avg.pct_of_peak_sustained_elapsed,gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed,sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_active,sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active,smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct
+    --metrics gpu__time_duration.sum,sm__throughput.avg.pct_of_peak_sustained_elapsed,gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed,sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_active,sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active,sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active,smsp__inst_executed_pipe_tensor.avg.pct_of_peak_sustained_active,smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct
+
 
 # =========================================================
 #                    Target 定义

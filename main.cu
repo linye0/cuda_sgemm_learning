@@ -3,12 +3,21 @@
 #include <cmath>
 #include <algorithm>
 #include <cuda_runtime.h>
+#include <cublas_v2.h> // [新增]
 #include "matmul.h"
 
 #define START_N 256
-#define END_N 4096
+#define END_N 8192
 #define STEP_N 256
 #define REPEAT 5
+
+#define CHECK_CUBLAS(call) { \
+    cublasStatus_t status = call; \
+    if (status != CUBLAS_STATUS_SUCCESS) { \
+        printf("Error: %s:%d, cuBLAS error: %d\n", __FILE__, __LINE__, status); \
+        exit(1); \
+    } \
+}
 
 #define CHECK_CUDA(call) { \
     const cudaError_t error = call; \
@@ -63,6 +72,11 @@ int main() {
     int max_dim = END_N;
     size_t max_bytes = (size_t)max_dim * max_dim * sizeof(float);
 
+    cublasHandle_t handle;
+    CHECK_CUBLAS(cublasCreate(&handle));
+
+    CHECK_CUBLAS(cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH));
+
     std::vector<float> h_A(max_dim * max_dim);
     std::vector<float> h_B(max_dim * max_dim);
     std::vector<float> h_C(max_dim * max_dim);     // 你的结果回传
@@ -100,14 +114,15 @@ int main() {
         // A. 跑 cuBLAS (作为基准线)
         // --------------------------------------
         {
-            // 热身
-            launch_cublas(d_A, d_B, d_C_ref, M, N, K);
+            // 热身 (传入 handle)
+            launch_cublas(handle, d_A, d_B, d_C_ref, M, N, K);
             cudaDeviceSynchronize();
 
-            // 计时 (重复多次取平均)
+            // 计时
             cudaEventRecord(start);
             for(int r=0; r<REPEAT; ++r) {
-                launch_cublas(d_A, d_B, d_C_ref, M, N, K);
+                // [修改] 传入 handle
+                launch_cublas(handle, d_A, d_B, d_C_ref, M, N, K);
             }
             cudaEventRecord(stop);
             CHECK_CUDA(cudaEventSynchronize(stop));
@@ -164,6 +179,8 @@ int main() {
         // 这里的 fflush 很重要，保证你能实时看到 python 画图进度（如果是实时管道的话）
         fflush(stdout); 
     }
+
+    CHECK_CUBLAS(cublasDestroy(handle));
 
     // 清理
     cudaFree(d_A); cudaFree(d_B); cudaFree(d_C); cudaFree(d_C_ref);

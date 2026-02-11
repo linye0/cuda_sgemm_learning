@@ -18,6 +18,6 @@ struct KernelInfo {
 std::vector<KernelInfo> get_kernels();
 
 // 4. 声明 cuBLAS 包装器 (作为基准)
-void launch_cublas(const float *A, const float *B, float *C, int M, int N, int K);
+void launch_cublas(cublasHandle_t handle, const float *A, const float *B, float *C, int M, int N, int K);
 
 #endif

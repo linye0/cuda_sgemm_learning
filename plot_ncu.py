@@ -11,20 +11,8 @@ import numpy as np
 INPUT_FILE = 'result/profile_log.csv'
 OUTPUT_FILE = 'result/ncu_analysis.png'
 
-# [新增] 想要绘制的算法列表 (填入 Kernel Short 名字)
-# 对应关系参考：
-#   - 'naive'
-#   - 'shared_mem'
-#   - 'thread_tiling'
-# 
-# 用法：
-#   TARGET_KERNELS = ['naive', 'thread_tiling']  <-- 只画 naive 和 thread_tiling
-#   TARGET_KERNELS = []                          <-- 画所有算法 (默认)
-TARGET_KERNELS = [
-    'naive', 
-    'shared_mem', 
-    'thread_tiling'
-]
+# 想要绘制的算法列表 (填入 Kernel Short 名字)
+TARGET_KERNELS = [] 
 # ===========================================
 
 def parse_ncu_csv(filepath):
@@ -67,12 +55,13 @@ def process_data(df):
     df['Grid_X'] = df['Grid Size'].apply(parse_dim)
     df['Block_X'] = df['Block Size'].apply(parse_dim)
 
-    # --- MatrixSize 计算修复 ---
+    # --- [修改点] MatrixSize 计算：包含 wmma/tensor 类型的分块尺寸 ---
     df['MatrixSize'] = df['Grid_X'] * df['Block_X']
-    tiling_mask = df['Kernel Name'].str.contains('tiling', case=False, na=False)
+    # 凡是分块大小为 128 的算子（Tiling, DoubleBuffer, WMMA），都用 Grid_X * 128 计算原始尺寸
+    tiling_mask = df['Kernel Name'].str.contains('tiling|buffer|wmma|tensor', case=False, na=False)
     if tiling_mask.any():
         df.loc[tiling_mask, 'MatrixSize'] = df.loc[tiling_mask, 'Grid_X'] * 128
-    # -------------------------
+    # -------------------------------------------------------------
 
     def clean_name(name):
         name = str(name).split('(')[0]
@@ -80,29 +69,23 @@ def process_data(df):
         return name
     df['Kernel Short'] = df['Kernel Name'].apply(clean_name)
 
-    # === [关键修改] 过滤算法 ===
     if TARGET_KERNELS:
-        # 打印一下当前的过滤目标，方便调试
-        print(f"Applying filter: Only plotting kernels in {TARGET_KERNELS}")
-        
-        # 过滤 DataFrame
-        original_count = len(df)
         df = df[df['Kernel Short'].isin(TARGET_KERNELS)]
-        new_count = len(df)
-        
         if df.empty:
-            print(f"Warning: No data left after filtering! Check your kernel names in TARGET_KERNELS.")
-            print(f"Available kernels in CSV: {df['Kernel Short'].unique()}")
+            print(f"Warning: No data left after filtering!")
             sys.exit(1)
-    # ==========================
 
+    # --- [修改点] 更新映射关系：加入 Tensor Core 专属指标 ---
     metrics_map = {
         'gpu__time_duration.sum': 'Time_ns',
         'sm__throughput.avg.pct_of_peak_sustained_elapsed': 'SM_Total',
         'gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed': 'Mem_DRAM',
         'sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_active': 'Pipe_LSU (Inst)',
         'sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active': 'Pipe_FMA (Math)',
-        'smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct': 'Stall_MIO (SharedMem)'
+        'smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct': 'Stall_MIO (SharedMem)',
+        # 新增 Tensor Core 指标映射
+        'sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active': 'Pipe_Tensor (Cycles)',
+        'smsp__inst_executed_pipe_tensor.avg.pct_of_peak_sustained_active': 'Pipe_Tensor (Inst)'
     }
     
     df_filtered = df[df['Metric Name'].isin(metrics_map.keys())].copy()
@@ -124,17 +107,25 @@ def process_data(df):
 def plot_analysis(df, output_path):
     sns.set_theme(style="whitegrid", rc={"axes.grid": True, "grid.linestyle": "--"})
     
-    # 获取过滤后存在的 Kernel，生成颜色盘
     unique_kernels = sorted(df['Kernel Short'].unique())
     palette = sns.color_palette("bright", len(unique_kernels))
     kernel_palette = dict(zip(unique_kernels, palette))
     
-    possible_cols = ['Pipe_LSU (Inst)', 'Pipe_FMA (Math)', 'Stall_MIO (SharedMem)', 'SM_Total', 'Mem_DRAM']
+    # --- [修改点] 加入新增指标到可视化列表 ---
+    possible_cols = [
+        'Pipe_LSU (Inst)', 
+        'Pipe_FMA (Math)', 
+        'Pipe_Tensor (Cycles)',   # 新增
+        'Pipe_Tensor (Inst)',     # 新增
+        'Stall_MIO (SharedMem)', 
+        'SM_Total', 
+        'Mem_DRAM'
+    ]
     valid_cols = [c for c in possible_cols if c in df.columns and df[c].notna().any()]
     
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(14, 12), sharex=True)
 
-    # --- Part 1 ---
+    # --- Part 1: GFLOPS ---
     if 'GFLOPS' in df.columns and df['GFLOPS'].notna().any():
         sns.lineplot(
             data=df, x='MatrixSize', y='GFLOPS', 
@@ -145,7 +136,7 @@ def plot_analysis(df, output_path):
         ax1.set_ylabel('GFLOPS', fontsize=12)
         ax1.legend(title='Kernel Version', loc='upper left')
 
-    # --- Part 2 ---
+    # --- Part 2: Pipeline Analysis ---
     if len(valid_cols) > 0:
         df_melt = df.melt(id_vars=['MatrixSize', 'Kernel Short'], value_vars=valid_cols, 
                           var_name='Metric', value_name='Utilization')
@@ -157,7 +148,7 @@ def plot_analysis(df, output_path):
         )
         ax2.set_title('Part 2: Pipeline Analysis (Color=Algorithm, Marker=Metric)', fontsize=14, fontweight='bold', color='darkred')
         ax2.set_ylabel('Utilization / Stall Ratio (%)', fontsize=12)
-        ax2.set_ylim(0, 105)
+        ax2.set_ylim(-5, 105) # 留一点余量
         ax2.legend(bbox_to_anchor=(1.01, 1), loc='upper left', borderaxespad=0, title='Legend')
     else:
         ax2.text(0.5, 0.5, "No Valid Pipeline Data Found", ha='center', va='center')
