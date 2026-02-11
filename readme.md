@@ -1,7 +1,7 @@
 # 矩阵乘法优化过程记录
 ## 朴素并行
 ### Naive算法
-Naive算法就是朴素并行，在计算$$AB=C$$的时候，每个thread负责算出C上的一个点:
+Naive算法就是朴素并行，在计算AB=C的时候，每个thread负责算出C上的一个点:
 ```cpp
 __global__ void matmul_naive_kernel(const float *A, const float *B, float *C, int M, int N, int K) {
     int row = blockIdx.y * blockDim.y + threadIdx.y;
