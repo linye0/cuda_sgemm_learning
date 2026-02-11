@@ -1,7 +1,7 @@
 # 矩阵乘法优化过程记录
 ## 朴素并行
 ### Naive算法
-Naive算法就是朴素并行，在计算$AB=C$的时候，每个thread负责算出C上的一个点:
+Naive算法就是朴素并行，在计算$$AB=C$$的时候，每个thread负责算出C上的一个点:
 ```cpp
 __global__ void matmul_naive_kernel(const float *A, const float *B, float *C, int M, int N, int K) {
     int row = blockIdx.y * blockDim.y + threadIdx.y;
@@ -69,7 +69,7 @@ $$Arithmetic\ Intensity = \frac{Floating\ point\ Operations(FLOPS)}{Memory\ Acce
 
 为了降低对于shared_mem的访问频率，我们采用thread_tiling策略和register_tiling策略，具体思路如下：
 
-首先需要明确shared_mem的计算效率从根本上怎么算出来的，之前我们说shared_mem算法的计算效率是0.5，是因为在算法的每个phase当中，每个thread只负责C矩阵当中的一个元素（一个元素就对应一次乘法操作，这边是1的由来），但是这个元素需要A和B当中的各一个元素（也就是两次shared_mem的访存，这边是2的由来），1/2 = 0.5。但是我们实际上可以让一个thread不仅仅计算一个元素，而是计算出一整个矩阵块的数值，比如说我们要求thread计算8*8的一个矩阵块，那么在每个phase当中，thread的计算次数就是8*8=64，而需要的数据是A的8\*1个数据和B的1\*8个数据，也就是总共有16次访存，那么此时的计算效率就变成了64/16=4，相比于0.5有八倍的提升。
+首先需要明确shared_mem的计算效率从根本上怎么算出来的，之前我们说shared_mem算法的计算效率是0.5，是因为在算法的每个phase当中，每个thread只负责C矩阵当中的一个元素（一个元素就对应一次乘法操作，这边是1的由来），但是这个元素需要A和B当中的各一个元素（也就是两次shared_mem的访存，这边是2的由来），1/2 = 0.5。但是我们实际上可以让一个thread不仅仅计算一个元素，而是计算出一整个矩阵块的数值，比如说我们要求thread计算8\*8的一个矩阵块，那么在每个phase当中，thread的计算次数就是8\*8=64，而需要的数据是A的8\*1个数据和B的1\*8个数据，也就是总共有16次访存，那么此时的计算效率就变成了64/16=4，相比于0.5有八倍的提升。
 
 具体算法如下：
 
