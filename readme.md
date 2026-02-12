@@ -1,5 +1,5 @@
 # 矩阵乘法优化过程记录
-### 运行方式
+## 运行方式
 ```shell
 # 运行全部kernel
 make run 
@@ -11,7 +11,6 @@ make profile
 make profile_pipeline
 # 上面两个指令当中，ncu监视的kernel要在makefile类里面的NCU_COMMON的-k参数里面修改（正则匹配）
 ```
-
 ### Naive算法
 Naive算法就是朴素并行，在计算AB=C的时候，每个thread负责算出C上的一个点:
 ```cpp
@@ -472,7 +471,7 @@ __global__ void matmul_double_buffer_wmma_padding_kernel(const float *A, const f
 }
 ```
 
-在这边我们把一个128*128的block由8个warp进行管理，每个warp所负责的区域是64*32，然后每个warp内部又有8个frag，负责从Ads读取数据的frag的大小是16\*8（8是BK，即每次从global memory里面读数的步长），负责从Bds读取数据的frag是8\*16，最后对应的frag_a和frag_b相乘，会得到一个16*16的frag_c，这样的frag_c一共有4\*2个，全部累加到frag_acc内（frag_acc的shape就是64\*32，用于存放一个warp内的最终计算结果）。这样总共执行(K + BK - 1)/BK次，便得到了每个block的最终结果。
+在这边我们把一个128\*128的block由8个warp进行管理，每个warp所负责的区域是64\*32，然后每个warp内部又有8个frag，负责从Ads读取数据的frag的大小是16\*8（8是BK，即每次从global memory里面读数的步长），负责从Bds读取数据的frag是8\*16，最后对应的frag_a和frag_b相乘，会得到一个16\*16的frag_c，这样的frag_c一共有4\*2个，全部累加到frag_acc内（frag_acc的shape就是64\*32，用于存放一个warp内的最终计算结果）。这样总共执行(K + BK - 1)/BK次，便得到了每个block的最终结果。
 
 最终性能表现如下，可以看到在我们测试的大部分数据范围内，表现比标准参数的cublas表现还要好：
 
