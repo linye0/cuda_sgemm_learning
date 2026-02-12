@@ -71,7 +71,7 @@ NCU_CMD      = sudo env "PATH=$(PATH)" ncu
 NCU_COMMON   = --csv --log-file $(PROFILE_CSV) --force-overwrite \
                --kernel-name-base function \
                --clock-control none \
-               -k "regex:buffer"
+               -k "regex:thread|buffer"
 
 # --- 3. 两种分析模式的指标配置 ---
 

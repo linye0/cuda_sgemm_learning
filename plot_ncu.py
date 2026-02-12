@@ -11,8 +11,8 @@ import numpy as np
 INPUT_FILE = 'result/profile_log.csv'
 OUTPUT_FILE = 'result/ncu_analysis.png'
 
-# 想要绘制的算法列表 (填入 Kernel Short 名字)
-TARGET_KERNELS = [] 
+# 想要绘制的算法列表 (支持模糊匹配：只要 Kernel Name 包含这些关键词就匹配)
+TARGET_KERNELS = ["wmma"] 
 # ===========================================
 
 def parse_ncu_csv(filepath):
@@ -69,11 +69,21 @@ def process_data(df):
         return name
     df['Kernel Short'] = df['Kernel Name'].apply(clean_name)
 
+    # --- [核心修改] 模糊匹配过滤逻辑 ---
     if TARGET_KERNELS:
-        df = df[df['Kernel Short'].isin(TARGET_KERNELS)]
+        # 构建正则表达式：匹配包含任意一个关键词的行（不区分大小写）
+        pattern = '|'.join(map(re.escape, TARGET_KERNELS))
+        
+        # 使用 str.contains 进行模糊匹配，case=False 表示不区分大小写
+        mask = df['Kernel Name'].str.contains(pattern, case=False, na=False)
+        df = df[mask]
+        
         if df.empty:
-            print(f"Warning: No data left after filtering!")
+            print(f"Warning: No data found for kernels matching {TARGET_KERNELS}")
+            print(f"Available kernels: {df['Kernel Short'].unique().tolist()}")
             sys.exit(1)
+        
+        print(f"Matched kernels: {df['Kernel Short'].unique().tolist()}")
 
     # --- [修改点] 更新映射关系：加入 Tensor Core 专属指标 ---
     metrics_map = {
