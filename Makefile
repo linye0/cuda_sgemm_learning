@@ -80,11 +80,6 @@ NCU_FLAGS_BASIC = $(NCU_COMMON) \
     --metrics gpu__time_duration.sum,sm__throughput.avg.pct_of_peak_sustained_elapsed,gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed
 
 # 模式 B: 全能管线分析 (兼容传统 FP32 与 Tensor Core)
-# 1. 基础指标: 时间、SM 吞吐、DRAM 吞吐
-# 2. 传统管线: FMA (CUDA Core 计算)
-# 3. Tensor 管线: Tensor (Tensor Core 计算) - 新增
-# 4. 访存与瓶颈: LSU (搬运)、MIO Throttle (Shared Mem 拥堵)
-# 模式 B: 深度管线分析 (修正版)
 NCU_FLAGS_PIPE = $(NCU_COMMON) \
     --metrics gpu__time_duration.sum,sm__throughput.avg.pct_of_peak_sustained_elapsed,gpu__dram_throughput.avg.pct_of_peak_sustained_elapsed,sm__inst_executed_pipe_lsu.avg.pct_of_peak_sustained_active,sm__pipe_fma_cycles_active.avg.pct_of_peak_sustained_active,sm__pipe_tensor_cycles_active.avg.pct_of_peak_sustained_active,smsp__inst_executed_pipe_tensor.avg.pct_of_peak_sustained_active,smsp__warp_issue_stalled_mio_throttle_per_warp_active.pct
 
