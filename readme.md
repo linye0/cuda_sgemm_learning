@@ -11,7 +11,7 @@ make profile
 make profile_pipeline
 # 上面两个指令当中，ncu监视的kernel要在makefile类里面的NCU_COMMON的-k参数里面修改（正则匹配）
 ```
-### Naive算法
+## Naive算法
 Naive算法就是朴素并行，在计算AB=C的时候，每个thread负责算出C上的一个点:
 ```cpp
 __global__ void matmul_naive_kernel(const float *A, const float *B, float *C, int M, int N, int K) {
@@ -27,7 +27,7 @@ __global__ void matmul_naive_kernel(const float *A, const float *B, float *C, in
 }
 ```
 Naive算法的效率很低，因为每次取得A和B的元素值都需要访问global_mem，访存开销远大于运算开销。
-### Shared_mem算法
+## Shared_mem算法
 Shared_mem在这个基础上更进一步，利用了每个Block内的shared_mem，在访问A和B的数据之前，先将A和B的数据搬运到shared_mem内（即代码中的Ads和Bds），然后再利用Ads和Bds内的数据进行计算，在实现shared_mem算法的时候，在每个循环当中，所有线程都要先进行搬运，再利用搬运过来的数据进行计算，代码如下:
 ```cpp
 __global__ void matmul_shared_mem_kernel(const float *A, const float *B, float *C, int M, int N, int K) {
@@ -53,7 +53,7 @@ __global__ void matmul_shared_mem_kernel(const float *A, const float *B, float *
     if (row < M && col < N) C[row * N + col] = val;
 }
 ```
-### Naive算法和shared_mem算法的性能分析
+## Naive算法和shared_mem算法的性能分析
 衡量算法的标准是GFLOPS，即每秒执行 10 亿次浮点运算的能力。
 
 我们采用的cublas库当中额矩阵乘法算法作为基准算法，分别在不同的矩阵规模下运行cublas算法，naive算法和shared_mem算法，可以得到下列GFLOPS数据：
@@ -76,7 +76,7 @@ $$Arithmetic\ Intensity = \frac{Floating\ point\ Operations(FLOPS)}{Memory\ Acce
 
 一般来说这个Memory Access指的是对于DRAM的访存，但是这边我们可以观察到MEM_DRAM的负载其实并不大，所以把这个公式迁移到对于FMA和Shared_mem的分析上面。可以得到我们当前的计算密度值只有0.5，访存两次计算一次，远远还不够，这是当前最需要优化的地方。
 
-### Thread_tiling算法
+## Thread_tiling算法
 
 为了降低对于shared_mem的访问频率，我们采用thread_tiling策略和register_tiling策略，具体思路如下：
 
@@ -158,7 +158,7 @@ void launch_thread_tiling(const float* A, const float* B, float* C, int M, int N
 
 发现shared_mem的占用率有了明显的下降，现在最高的是FMA的占用率，但是还是只有50%左右，对于矩阵乘法这种计算密集型算法，理想的情况应该是FMA的占用率在90%左右或者更高，目前只有50%是因为我们当前的流程是load->calculate->load->compute，在load的时候FMA并没有任务，导致FMA在等待load的时候浪费了太多时间。因此需要进行进一步的优化，引入double buffering来掩盖访存的延迟。
 
-### Double_buffer算法
+## Double_buffer算法
 
 为了缓解这种calculate等load而产生的延迟，我们需要实现calculate和load的并行，即：
 ![alt text](<fig/Memory Load and Compute-2026-02-12-054430.png>)
@@ -302,7 +302,7 @@ __global__ void matmul_double_buffer_kernel(const float *A, const float *B, floa
 
 目前的GFLOPS已经达到了cublas实现的80%左右，接下来如果还要进一步优化就要加入tensor core，来取代我们现在使用的CUDA core。
 
-### Tensor_core(WMMA) 算法
+## Tensor_core(WMMA) 算法
 
 首先介绍一下tensor core的一些基本概念：
 
