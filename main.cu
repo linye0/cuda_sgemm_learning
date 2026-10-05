@@ -1,225 +1,308 @@
-#include <iostream>
-#include <vector>
-#include <cmath>
 #include <algorithm>
-#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <vector>
+
 #include <cublas_v2.h>
+#include <cuda_runtime.h>
+
 #include "matmul.h"
 
-#define START_N 256
-#define END_N 8192
-#define STEP_N 256
-#define REPEAT 5
+namespace {
 
-// 辅助函数：向上取整到 128
-inline int round_up_128(int n) {
-    return ((n + 127) / 128) * 128;
-}
+struct Options {
+    int min_size = 256;
+    int max_size = 4096;
+    int step = 256;
+    int repeat = 10;
+    int warmup = 2;
+    int seed = 42;
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    bool benchmark_cublas = true;
+    bool validate = true;
+    bool list_kernels = false;
+    std::string kernel_filter;
+    std::string output_path;
+};
 
-#define CHECK_CUBLAS(call) { \
-    cublasStatus_t status = call; \
+struct Shape { int m; int n; int k; };
+
+#define CHECK_CUBLAS(call) do { \
+    const cublasStatus_t status = (call); \
     if (status != CUBLAS_STATUS_SUCCESS) { \
-        printf("Error: %s:%d, cuBLAS error: %d\n", __FILE__, __LINE__, status); \
-        exit(1); \
+        std::cerr << "cuBLAS error " << status << " at " << __FILE__ << ':' << __LINE__ << '\n'; \
+        std::exit(EXIT_FAILURE); \
     } \
+} while (0)
+
+#define CHECK_CUDA(call) do { \
+    const cudaError_t status = (call); \
+    if (status != cudaSuccess) { \
+        std::cerr << "CUDA error at " << __FILE__ << ':' << __LINE__ \
+                  << ": " << cudaGetErrorString(status) << '\n'; \
+        std::exit(EXIT_FAILURE); \
+    } \
+} while (0)
+
+int positive_int(const char* option, const char* value) {
+    char* end = nullptr;
+    const long parsed = std::strtol(value, &end, 10);
+    if (*value == '\0' || *end != '\0' || parsed <= 0 || parsed > std::numeric_limits<int>::max()) {
+        std::cerr << "Invalid value for " << option << ": " << value << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+    return static_cast<int>(parsed);
 }
 
-#define CHECK_CUDA(call) { \
-    const cudaError_t error = call; \
-    if (error != cudaSuccess) { \
-        printf("Error: %s:%d, code: %d, reason: %s\n", __FILE__, __LINE__, error, cudaGetErrorString(error)); \
-        exit(1); \
-    } \
+void print_help(const char* program) {
+    std::cout
+        << "Reproducible CUDA SGEMM benchmark\n\n"
+        << "Usage: " << program << " [options]\n\n"
+        << "Sweep mode (M=size, N=size+1, K=size+3):\n"
+        << "  --min-size N          First size (default: 256)\n"
+        << "  --max-size N          Last size (default: 4096)\n"
+        << "  --step N              Sweep increment (default: 256)\n\n"
+        << "Single-shape mode:\n"
+        << "  --m M --n N --k K     Benchmark MxK * KxN\n\n"
+        << "Controls:\n"
+        << "  --repeat N            Timed launches (default: 10)\n"
+        << "  --warmup N            Warm-up launches (default: 2)\n"
+        << "  --kernel TEXT         Filter kernels by name\n"
+        << "  --no-cublas           Exclude cuBLAS from timed results\n"
+        << "  --no-validate         Skip correctness checks\n"
+        << "  --output FILE         Write CSV to FILE\n"
+        << "  --seed N              Input RNG seed (default: 42)\n"
+        << "  --list-kernels        Print available kernels\n"
+        << "  --help                 Show this help\n";
 }
 
-bool verify_result(const float *gpu_res, const float* cpu_res, int M, int N, int stride_N) {
-    int errors = 0;
-    int max_print = 5; 
-    
-    // 注意：这里的循环要按照 valid 区域 (M x N) 遍历
-    for (int i = 0; i < M; ++i) {
-        for (int j = 0; j < N; ++j) {
-            // stride_N 是 CPU 结果的行宽 (通常等于 N，但在验证 padding 结果时很有用)
-            int idx = i * stride_N + j;
-            float diff = std::abs(gpu_res[idx] - cpu_res[idx]);
-            float ref = std::abs(cpu_res[idx]);
-            
-            bool is_error = false;
-            if (ref < 0.01f) {
-                if (diff > 1e-3f) is_error = true;
-            } else {
-                if (diff / ref > 1e-3f) is_error = true;
+Options parse_options(int argc, char** argv) {
+    Options options;
+    for (int i = 1; i < argc; ++i) {
+        const std::string arg = argv[i];
+        const auto value = [&](const char* name) -> const char* {
+            if (i + 1 >= argc) {
+                std::cerr << "Missing value for " << name << '\n';
+                std::exit(EXIT_FAILURE);
             }
+            return argv[++i];
+        };
+        if (arg == "--min-size") options.min_size = positive_int(arg.c_str(), value(arg.c_str()));
+        else if (arg == "--max-size") options.max_size = positive_int(arg.c_str(), value(arg.c_str()));
+        else if (arg == "--step") options.step = positive_int(arg.c_str(), value(arg.c_str()));
+        else if (arg == "--repeat") options.repeat = positive_int(arg.c_str(), value(arg.c_str()));
+        else if (arg == "--warmup") options.warmup = positive_int(arg.c_str(), value(arg.c_str()));
+        else if (arg == "--seed") options.seed = positive_int(arg.c_str(), value(arg.c_str()));
+        else if (arg == "--m") options.m = positive_int(arg.c_str(), value(arg.c_str()));
+        else if (arg == "--n") options.n = positive_int(arg.c_str(), value(arg.c_str()));
+        else if (arg == "--k") options.k = positive_int(arg.c_str(), value(arg.c_str()));
+        else if (arg == "--kernel") options.kernel_filter = value(arg.c_str());
+        else if (arg == "--output") options.output_path = value(arg.c_str());
+        else if (arg == "--no-cublas") options.benchmark_cublas = false;
+        else if (arg == "--no-validate") options.validate = false;
+        else if (arg == "--list-kernels") options.list_kernels = true;
+        else if (arg == "--help" || arg == "-h") {
+            print_help(argv[0]);
+            std::exit(EXIT_SUCCESS);
+        } else {
+            std::cerr << "Unknown option: " << arg << "\nUse --help for usage.\n";
+            std::exit(EXIT_FAILURE);
+        }
+    }
+    const int explicit_dims = (options.m > 0) + (options.n > 0) + (options.k > 0);
+    if (explicit_dims != 0 && explicit_dims != 3) {
+        std::cerr << "--m, --n and --k must be supplied together.\n";
+        std::exit(EXIT_FAILURE);
+    }
+    if (options.min_size > options.max_size) {
+        std::cerr << "--min-size cannot exceed --max-size.\n";
+        std::exit(EXIT_FAILURE);
+    }
+    return options;
+}
 
-            if (is_error) {
-                errors++;
-                if (errors <= max_print) {
-                    fprintf(stderr, "Mismatch at [%d, %d]: My %.6f vs Ref %.6f (Diff: %.6f)\n", 
-                            i, j, gpu_res[idx], cpu_res[idx], diff);
+int round_up_128(int value) { return ((value + 127) / 128) * 128; }
+
+std::vector<Shape> make_shapes(const Options& options) {
+    if (options.m > 0) return {{options.m, options.n, options.k}};
+    std::vector<Shape> shapes;
+    for (int size = options.min_size; size <= options.max_size; size += options.step) {
+        shapes.push_back({size, size + 1, size + 3});
+        if (size > options.max_size - options.step) break;
+    }
+    return shapes;
+}
+
+bool verify_result(const float* actual, const float* reference, int m, int n) {
+    int errors = 0;
+    constexpr int max_print = 5;
+    for (int row = 0; row < m; ++row) {
+        for (int col = 0; col < n; ++col) {
+            const size_t index = static_cast<size_t>(row) * n + col;
+            const float diff = std::abs(actual[index] - reference[index]);
+            const float tolerance = 1e-3f + 1e-3f * std::abs(reference[index]);
+            if (diff > tolerance) {
+                if (++errors <= max_print) {
+                    std::cerr << "Mismatch at [" << row << ", " << col << "]: got "
+                              << actual[index] << ", expected " << reference[index]
+                              << ", diff " << diff << '\n';
                 }
             }
         }
     }
-    
-    if (errors > 0) {
-        fprintf(stderr, "Total %d mismatches found.\n", errors);
-        return false;
-    }
-    return true;
+    if (errors > 0) std::cerr << "Validation failed with " << errors << " mismatches.\n";
+    return errors == 0;
 }
 
-int main() {
-    printf("%-12s, %-20s, %10s, %10s\n", "MatrixSize", "KernelName", "GFLOPS", "Time(ms)");
+template <typename Launch>
+float benchmark_ms(Launch launch, int warmup, int repeat, cudaEvent_t start, cudaEvent_t stop) {
+    for (int i = 0; i < warmup; ++i) launch();
+    CHECK_CUDA(cudaGetLastError());
+    CHECK_CUDA(cudaDeviceSynchronize());
+    CHECK_CUDA(cudaEventRecord(start));
+    for (int i = 0; i < repeat; ++i) launch();
+    CHECK_CUDA(cudaEventRecord(stop));
+    CHECK_CUDA(cudaEventSynchronize(stop));
+    float elapsed_ms = 0.0f;
+    CHECK_CUDA(cudaEventElapsedTime(&elapsed_ms, start, stop));
+    return elapsed_ms / repeat;
+}
 
-    // 1. 准备最大所需的内存 (一次性分配)
-    // 注意：我们要分配的是 Padding 后的最大尺寸，并且准备一些余量
-    int max_dim = END_N + 128; 
-    int max_pad_dim = round_up_128(max_dim + 3); // +3 是为了覆盖 K=size+3 的情况
-    
-    size_t max_bytes_raw = (size_t)max_dim * max_dim * sizeof(float); // 原始数据大小
-    size_t max_bytes_pad = (size_t)max_pad_dim * max_pad_dim * sizeof(float); // Padding 数据大小
+double gflops(const Shape& shape, float elapsed_ms) {
+    return (2.0 * shape.m * shape.n * shape.k) / (elapsed_ms * 1e-3) / 1e9;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    const Options options = parse_options(argc, argv);
+    const std::vector<KernelInfo> all_kernels = get_kernels();
+    if (options.list_kernels) {
+        std::cout << "cuBLAS\n";
+        for (const auto& kernel : all_kernels) std::cout << kernel.name << '\n';
+        return EXIT_SUCCESS;
+    }
+
+    std::vector<KernelInfo> kernels;
+    for (const auto& kernel : all_kernels) {
+        if (options.kernel_filter.empty() || kernel.name.find(options.kernel_filter) != std::string::npos) kernels.push_back(kernel);
+    }
+    if (kernels.empty()) {
+        std::cerr << "No kernel matched filter: " << options.kernel_filter << '\n';
+        return EXIT_FAILURE;
+    }
+
+    const std::vector<Shape> shapes = make_shapes(options);
+    int max_m = 0, max_n = 0, max_k = 0;
+    for (const Shape& shape : shapes) {
+        max_m = std::max(max_m, shape.m);
+        max_n = std::max(max_n, shape.n);
+        max_k = std::max(max_k, shape.k);
+    }
+    const int max_m_pad = round_up_128(max_m);
+    const int max_n_pad = round_up_128(max_n);
+    const int max_k_pad = round_up_128(max_k);
+
+    cudaDeviceProp device{};
+    CHECK_CUDA(cudaGetDeviceProperties(&device, 0));
+    std::cerr << "GPU: " << device.name << " (sm_" << device.major << device.minor << ")\n"
+              << "Shapes: " << shapes.size() << ", repeat: " << options.repeat
+              << ", warmup: " << options.warmup << ", validation: "
+              << (options.validate ? "on" : "off") << '\n';
+
+    std::ofstream output_file;
+    std::ostream* output = &std::cout;
+    if (!options.output_path.empty()) {
+        output_file.open(options.output_path);
+        if (!output_file) {
+            std::cerr << "Cannot open output file: " << options.output_path << '\n';
+            return EXIT_FAILURE;
+        }
+        output = &output_file;
+    }
+    *output << "M,N,K,KernelName,GFLOPS,TimeMs\n";
+
+    std::srand(options.seed);
+    std::vector<float> h_a(static_cast<size_t>(max_m) * max_k);
+    std::vector<float> h_b(static_cast<size_t>(max_k) * max_n);
+    std::vector<float> h_result(static_cast<size_t>(max_m) * max_n);
+    std::vector<float> h_reference(static_cast<size_t>(max_m) * max_n);
+    for (float& item : h_a) item = static_cast<float>(std::rand()) / RAND_MAX;
+    for (float& item : h_b) item = static_cast<float>(std::rand()) / RAND_MAX;
+
+    float *d_a = nullptr, *d_b = nullptr, *d_reference = nullptr;
+    float *d_a_pad = nullptr, *d_b_pad = nullptr, *d_result_pad = nullptr;
+    CHECK_CUDA(cudaMalloc(&d_a, h_a.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_b, h_b.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_reference, h_reference.size() * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_a_pad, static_cast<size_t>(max_m_pad) * max_k_pad * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_b_pad, static_cast<size_t>(max_k_pad) * max_n_pad * sizeof(float)));
+    CHECK_CUDA(cudaMalloc(&d_result_pad, static_cast<size_t>(max_m_pad) * max_n_pad * sizeof(float)));
 
     cublasHandle_t handle;
     CHECK_CUBLAS(cublasCreate(&handle));
     CHECK_CUBLAS(cublasSetMathMode(handle, CUBLAS_DEFAULT_MATH));
-
-    // Host 内存
-    std::vector<float> h_A(max_dim * max_dim);
-    std::vector<float> h_B(max_dim * max_dim);
-    std::vector<float> h_C_valid(max_dim * max_dim); // 用于存放从 GPU 取回的有效结果
-    std::vector<float> h_C_ref(max_dim * max_dim);   // cuBLAS 基准结果
-
-    // 初始化随机数据
-    for (size_t i = 0; i < h_A.size(); ++i) h_A[i] = static_cast<float>(rand()) / RAND_MAX;
-    for (size_t i = 0; i < h_B.size(); ++i) h_B[i] = static_cast<float>(rand()) / RAND_MAX;
-
-    // Device 内存：分为 "Raw" (原始) 和 "Pad" (填充) 两套
-    float *d_A, *d_B, *d_C_ref;
-    float *d_A_pad, *d_B_pad, *d_C_pad;
-
-    // 原始数据显存 (用于 cuBLAS 基准)
-    CHECK_CUDA(cudaMalloc(&d_A, max_bytes_raw));
-    CHECK_CUDA(cudaMalloc(&d_B, max_bytes_raw));
-    CHECK_CUDA(cudaMalloc(&d_C_ref, max_bytes_raw));
-
-    // Padding 数据显存 (用于所有自定义 Kernel)
-    CHECK_CUDA(cudaMalloc(&d_A_pad, max_bytes_pad));
-    CHECK_CUDA(cudaMalloc(&d_B_pad, max_bytes_pad));
-    CHECK_CUDA(cudaMalloc(&d_C_pad, max_bytes_pad));
-
-    // 拷贝原始数据到 GPU
-    CHECK_CUDA(cudaMemcpy(d_A, h_A.data(), max_bytes_raw, cudaMemcpyHostToDevice));
-    CHECK_CUDA(cudaMemcpy(d_B, h_B.data(), max_bytes_raw, cudaMemcpyHostToDevice));
-
     cudaEvent_t start, stop;
-    cudaEventCreate(&start); cudaEventCreate(&stop);
+    CHECK_CUDA(cudaEventCreate(&start));
+    CHECK_CUDA(cudaEventCreate(&stop));
 
-    std::vector<KernelInfo> kernels = get_kernels();
+    for (const Shape& shape : shapes) {
+        const int m_pad = round_up_128(shape.m);
+        const int n_pad = round_up_128(shape.n);
+        const int k_pad = round_up_128(shape.k);
+        CHECK_CUDA(cudaMemcpy(d_a, h_a.data(), static_cast<size_t>(shape.m) * shape.k * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_b, h_b.data(), static_cast<size_t>(shape.k) * shape.n * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemset(d_a_pad, 0, static_cast<size_t>(m_pad) * k_pad * sizeof(float)));
+        CHECK_CUDA(cudaMemset(d_b_pad, 0, static_cast<size_t>(k_pad) * n_pad * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy2D(d_a_pad, k_pad * sizeof(float), d_a, shape.k * sizeof(float), shape.k * sizeof(float), shape.m, cudaMemcpyDeviceToDevice));
+        CHECK_CUDA(cudaMemcpy2D(d_b_pad, n_pad * sizeof(float), d_b, shape.n * sizeof(float), shape.n * sizeof(float), shape.k, cudaMemcpyDeviceToDevice));
 
-    // ==========================================
-    // 2. 循环测试
-    // ==========================================
-    for (int size = START_N; size <= END_N; size += STEP_N) {
-        int M = size;
-        int N = size + 1;
-        int K = size + 3;
-
-        // 计算 Padding 后的尺寸
-        int M_pad = round_up_128(M);
-        int N_pad = round_up_128(N);
-        int K_pad = round_up_128(K);
-
-        // -------------------------------------------------------------
-        // Step 0: 准备数据 (Padding)
-        // 这一步在计时圈外完成，模拟工业界 "预处理好" 的场景
-        // -------------------------------------------------------------
-        
-        // A. 清零 Pad 缓冲区 (必须！防止边缘脏数据影响计算)
-        CHECK_CUDA(cudaMemset(d_A_pad, 0, M_pad * K_pad * sizeof(float)));
-        CHECK_CUDA(cudaMemset(d_B_pad, 0, K_pad * N_pad * sizeof(float)));
-        // C 不需要清零，会被覆盖
-
-        // B. 将有效数据搬运到 Pad 缓冲区 (Device -> Device)
-        // 这是一个 strided copy (2D copy)
-        CHECK_CUDA(cudaMemcpy2D(d_A_pad, K_pad * sizeof(float), d_A, K * sizeof(float), K * sizeof(float), M, cudaMemcpyDeviceToDevice));
-        CHECK_CUDA(cudaMemcpy2D(d_B_pad, N_pad * sizeof(float), d_B, N * sizeof(float), N * sizeof(float), K, cudaMemcpyDeviceToDevice));
-
-
-        // --------------------------------------
-        // 1. 跑 cuBLAS (基准线) - 使用原始尺寸和原始指针
-        // --------------------------------------
-        {
-            // 运行在原始数据上，作为绝对正确的参考
-            launch_cublas(handle, d_A, d_B, d_C_ref, M, N, K);
-            cudaDeviceSynchronize();
-
-            cudaEventRecord(start);
-            for(int r=0; r<REPEAT; ++r) {
-                launch_cublas(handle, d_A, d_B, d_C_ref, M, N, K);
-            }
-            cudaEventRecord(stop);
-            CHECK_CUDA(cudaEventSynchronize(stop));
-            
-            float milliseconds = 0;
-            cudaEventElapsedTime(&milliseconds, start, stop);
-            float avg_time = milliseconds / REPEAT;
-            double gflops = (2.0 * M * N * K) / (avg_time * 1e-3) / 1e9;
-
-            printf("%-12d, %-20s, %10.2f, %10.3f\n", size, "cuBLAS", gflops, avg_time);
-
-            // 拷回 cuBLAS 结果用于校验
-            CHECK_CUDA(cudaMemcpy(h_C_ref.data(), d_C_ref, M * N * sizeof(float), cudaMemcpyDeviceToHost));
+        const auto cublas_launch = [&] { launch_cublas(handle, d_a, d_b, d_reference, shape.m, shape.n, shape.k); };
+        if (options.validate || options.benchmark_cublas) {
+            cublas_launch();
+            CHECK_CUDA(cudaGetLastError());
+            CHECK_CUDA(cudaDeviceSynchronize());
+        }
+        if (options.validate) {
+            CHECK_CUDA(cudaMemcpy(h_reference.data(), d_reference, static_cast<size_t>(shape.m) * shape.n * sizeof(float), cudaMemcpyDeviceToHost));
+        }
+        if (options.benchmark_cublas) {
+            const float ms = benchmark_ms(cublas_launch, options.warmup, options.repeat, start, stop);
+            *output << shape.m << ',' << shape.n << ',' << shape.k << ",cuBLAS," << gflops(shape, ms) << ',' << ms << '\n';
         }
 
-        // --------------------------------------
-        // 2. 跑自定义 Kernels - 使用 Padding 数据
-        // --------------------------------------
         for (const auto& kernel : kernels) {
-            // 清空 d_C_pad
-            CHECK_CUDA(cudaMemset(d_C_pad, 0, M_pad * N_pad * sizeof(float)));
-
-            // 热身 (注意：传入的是 Pad 后的尺寸和指针)
-            kernel.func(d_A_pad, d_B_pad, d_C_pad, M_pad, N_pad, K_pad);
-            cudaDeviceSynchronize();
-
-            // 计时
-            cudaEventRecord(start);
-            for(int r=0; r<REPEAT; ++r) {
-                kernel.func(d_A_pad, d_B_pad, d_C_pad, M_pad, N_pad, K_pad);
+            CHECK_CUDA(cudaMemset(d_result_pad, 0, static_cast<size_t>(m_pad) * n_pad * sizeof(float)));
+            const auto launch = [&] { kernel.func(d_a_pad, d_b_pad, d_result_pad, m_pad, n_pad, k_pad); };
+            const float ms = benchmark_ms(launch, options.warmup, options.repeat, start, stop);
+            if (options.validate) {
+                CHECK_CUDA(cudaMemcpy2D(h_result.data(), shape.n * sizeof(float), d_result_pad, n_pad * sizeof(float),
+                                        shape.n * sizeof(float), shape.m, cudaMemcpyDeviceToHost));
+                if (!verify_result(h_result.data(), h_reference.data(), shape.m, shape.n)) {
+                    std::cerr << "Kernel " << kernel.name << " failed for " << shape.m << 'x' << shape.n << 'x' << shape.k << '\n';
+                    return EXIT_FAILURE;
+                }
+                std::cerr << "PASS " << kernel.name << " @ " << shape.m << 'x' << shape.n << 'x' << shape.k << '\n';
             }
-            cudaEventRecord(stop);
-            CHECK_CUDA(cudaEventSynchronize(stop));
-
-            float milliseconds = 0;
-            cudaEventElapsedTime(&milliseconds, start, stop);
-            float avg_time = milliseconds / REPEAT;
-            // GFLOPS 计算基于“实际计算量”还是“有效计算量”？
-            // 通常为了公平对比，我们用“有效计算量(MxNxK)”除以时间。
-            // 虽然 Kernel 实际算了 M_pad x N_pad x K_pad，但多算的是 Overhead。
-            double gflops = (2.0 * M * N * K) / (avg_time * 1e-3) / 1e9;
-
-            printf("%-12d, %-20s, %10.2f, %10.3f\n", size, kernel.name.c_str(), gflops, avg_time);
-
-            // ---------------------------------------------------------
-            // 校验结果：从 Pad 缓冲区提取有效区域 (Device -> Host)
-            // ---------------------------------------------------------
-            // srcPitch = N_pad * 4, dstPitch = N * 4, width = N * 4, height = M
-            CHECK_CUDA(cudaMemcpy2D(h_C_valid.data(), N * sizeof(float),
-                                    d_C_pad,      N_pad * sizeof(float),
-                                    N * sizeof(float), M, cudaMemcpyDeviceToHost));
-
-            if (!verify_result(h_C_valid.data(), h_C_ref.data(), M, N, N)) {
-                fprintf(stderr, "Error: Kernel %s failed validation at size %d!\n", kernel.name.c_str(), size);
-            }
+            *output << shape.m << ',' << shape.n << ',' << shape.k << ',' << kernel.name << ',' << gflops(shape, ms) << ',' << ms << '\n';
         }
-        
-        fflush(stdout); 
+        output->flush();
     }
 
+    CHECK_CUDA(cudaEventDestroy(start));
+    CHECK_CUDA(cudaEventDestroy(stop));
     CHECK_CUBLAS(cublasDestroy(handle));
-
-    cudaFree(d_A); cudaFree(d_B); cudaFree(d_C_ref);
-    cudaFree(d_A_pad); cudaFree(d_B_pad); cudaFree(d_C_pad);
-    cudaEventDestroy(start); cudaEventDestroy(stop);
-    return 0;
+    CHECK_CUDA(cudaFree(d_a));
+    CHECK_CUDA(cudaFree(d_b));
+    CHECK_CUDA(cudaFree(d_reference));
+    CHECK_CUDA(cudaFree(d_a_pad));
+    CHECK_CUDA(cudaFree(d_b_pad));
+    CHECK_CUDA(cudaFree(d_result_pad));
+    return EXIT_SUCCESS;
 }

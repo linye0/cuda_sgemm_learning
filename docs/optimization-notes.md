@@ -58,11 +58,11 @@ __global__ void matmul_shared_mem_kernel(const float *A, const float *B, float *
 
 我们采用的cublas库当中额矩阵乘法算法作为基准算法，分别在不同的矩阵规模下运行cublas算法，naive算法和shared_mem算法，可以得到下列GFLOPS数据：
 
-![alt text](fig/image.png)
+![alt text](../fig/image.png)
 
 可以看到shared_mem的算法相比于naive算法略有改善，但是相比标准实现的效率还是差的非常远，我们采用ncu对其运行的指标进行监视:
 
-![alt text](fig/image-2.png)
+![alt text](../fig/image-2.png)
 
 可以看到两个算法的主要开销都是LSU带来的，LSU用于从shared_mem当中取得数据，然后送给FMA进行计算，LSU负载太大是由于下列语句：
 
@@ -150,18 +150,18 @@ void launch_thread_tiling(const float* A, const float* B, float* C, int M, int N
 }
 ```
 
-![alt text](fig/image-5.png)
+![alt text](../fig/image-5.png)
 
 用ncu进行瓶颈分析，得到如下的图表:
 
-![alt text](fig/image-3.png)
+![alt text](../fig/image-3.png)
 
 发现shared_mem的占用率有了明显的下降，现在最高的是FMA的占用率，但是还是只有50%左右，对于矩阵乘法这种计算密集型算法，理想的情况应该是FMA的占用率在90%左右或者更高，目前只有50%是因为我们当前的流程是load->calculate->load->compute，在load的时候FMA并没有任务，导致FMA在等待load的时候浪费了太多时间。因此需要进行进一步的优化，引入double buffering来掩盖访存的延迟。
 
 ## Double_buffer算法
 
 为了缓解这种calculate等load而产生的延迟，我们需要实现calculate和load的并行，即：
-![alt text](<fig/Memory Load and Compute-2026-02-12-054430.png>)
+![alt text](<../fig/Memory Load and Compute-2026-02-12-054430.png>)
 
 为此，我们需要用到cuda所提供的几个原语：
 
@@ -288,15 +288,15 @@ __global__ void matmul_double_buffer_kernel(const float *A, const float *B, floa
 
 在进行了double buffering之后，可以看到算法的效率得到了明显的提升：
 
-![alt text](fig/image-6.png)
+![alt text](../fig/image-6.png)
 
 使用ncu对double buffering算法进行瓶颈分析：
 
-![alt text](fig/image-7.png)
+![alt text](../fig/image-7.png)
 
 我们可以把其和thread_tiling的图像做对比：
 
-![alt text](fig/image-8.png)
+![alt text](../fig/image-8.png)
 
 可以发现两者的走势比较相像，区别就是double buffering算法对于SM的利用率更高了，这是因为Warp不再因为发起Load指令而被完全挂起，更多的活动Warp可以持续向FMA管线发射计算指令，从而推高了SMTotal 的整体水平。
 
@@ -475,10 +475,10 @@ __global__ void matmul_double_buffer_wmma_padding_kernel(const float *A, const f
 
 最终性能表现如下，可以看到在我们测试的大部分数据范围内，表现比标准参数的cublas表现还要好：
 
-![alt text](fig/image-9.png)
+![alt text](../fig/image-9.png)
 
 ncu指标分析如下：
 
-![alt text](fig/image-10.png)
+![alt text](../fig/image-10.png)
 
 可以看到tensor core相关的利用率实际上也不是特别高，推测是因为运算能力太强了，数据供不上导致出现了计算核心空等的情况。不过整体的运算速度已经非常优秀了，达到了我们的优化目标。

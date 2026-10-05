@@ -39,6 +39,7 @@ __global__ void matmul_naive_kernel(const float *A, const float *B, float *C, in
 
 // 2. Shared Memory Kernel
 __global__ void matmul_shared_mem_kernel(const float *A, const float *B, float *C, int M, int N, int K) {
+    // Shared Memory Kernel就是先把一整块数据搬运到shared_mem里面
     __shared__ float Ads[SHARED_MEM_BLOCK_SIZE][SHARED_MEM_BLOCK_SIZE];
     __shared__ float Bds[SHARED_MEM_BLOCK_SIZE][SHARED_MEM_BLOCK_SIZE];
     int bx = blockIdx.x; int by = blockIdx.y;
@@ -58,11 +59,15 @@ __global__ void matmul_shared_mem_kernel(const float *A, const float *B, float *
         for (int k = 0; k < SHARED_MEM_BLOCK_SIZE; ++k) val += Ads[ty][k] * Bds[k][tx];
         __syncthreads();
     }
+
     if (row < M && col < N) C[row * N + col] = val;
 }
 
 // 3. Thread_tile Kernel
 __global__ void matmul_thread_tiling_kernel(const float *A, const float *B, float *C, int M, int N, int K) {
+    // 第一步：把A矩阵的数据和B矩阵的数据从HBM联合搬运到shared_memory里面（使用float4和warp的特性）
+    // 第二步：每个thread取用shared_memory里面的数据到register里面，然后使用register的数据（复用），计算自己负责的子块（通过分别取A的一列和B的一行进行外积，把结果相加起来得到）
+    // 第三步: 回填结果
     __shared__ float Ads[BLOCK_SIZE][BK];
     __shared__ float Bds[BK][BLOCK_SIZE];
 
@@ -114,39 +119,41 @@ __global__ void matmul_thread_tiling_kernel(const float *A, const float *B, floa
     }
 }
 
-__device__ void load_tile_async(const float* A, const float* B, float Ads[2][BLOCK_SIZE][BK], float Bds[2][BK][BLOCK_SIZE], 
+template<int BS, int DEPTH, int TT>
+__device__ void load_tile_async(const float* A, const float* B, float Ads[2][BS][DEPTH], float Bds[2][DEPTH][BS],
                                int M, int N, int K, int stage, int offset_k, int tx, int ty, int bx, int by) {
     int tid = tx + ty * blockDim.x;
 
     // Load A: 直接 cp.async，Padding 保证了不会越界且地址对齐
-    int load_row_a = tid / (BK / 4);
-    int load_col_a = (tid % (BK / 4)) * 4;
-    __pipeline_memcpy_async(&Ads[stage][load_row_a][load_col_a], &A[(by * BLOCK_SIZE + load_row_a) * K + (offset_k + load_col_a)], 16);
+    int load_row_a = tid / (DEPTH / 4);
+    int load_col_a = (tid % (DEPTH / 4)) * 4;
+    __pipeline_memcpy_async(&Ads[stage][load_row_a][load_col_a], &A[(by * BS + load_row_a) * K + (offset_k + load_col_a)], 16);
 
     // Load B: 同理
-    int load_row_b = tid / (BLOCK_SIZE / 4);
-    int load_col_b = (tid % (BLOCK_SIZE / 4)) * 4;
-    __pipeline_memcpy_async(&Bds[stage][load_row_b][load_col_b], &B[(offset_k + load_row_b) * N + (bx * BLOCK_SIZE + load_col_b)], 16);
+    int load_row_b = tid / (BS / 4);
+    int load_col_b = (tid % (BS / 4)) * 4;
+    __pipeline_memcpy_async(&Bds[stage][load_row_b][load_col_b], &B[(offset_k + load_row_b) * N + (bx * BS + load_col_b)], 16);
 }
 
 // 4. double buffer kernel
+template<int BS, int DEPTH, int TT>
 __global__ void matmul_double_buffer_kernel(const float *A, const float *B, float *C, int M, int N, int K) {
-    __shared__ float Ads[2][BLOCK_SIZE][BK];
-    __shared__ float Bds[2][BK][BLOCK_SIZE];
+    __shared__ float Ads[2][BS][DEPTH];
+    __shared__ float Bds[2][DEPTH][BS];
 
     int tx = threadIdx.x; int ty = threadIdx.y;
     int bx = blockIdx.x; int by = blockIdx.y;
 
-    float val[THREAD_TILE][THREAD_TILE] = {0.0};
-    float reg_a[THREAD_TILE] = {0.0};
-    float reg_b[THREAD_TILE] = {0.0};
+    float val[TT][TT] = {0.0};
+    float reg_a[TT] = {0.0};
+    float reg_b[TT] = {0.0};
 
     int write_stage = 0;
     int read_stage = 0;
 
     // 预取第 0 个 Tile
 
-    load_tile_async(A, B, Ads, Bds, M, N, K, write_stage, 0, tx, ty, bx, by);
+    load_tile_async<BS, DEPTH, TT>(A, B, Ads, Bds, M, N, K, write_stage, 0, tx, ty, bx, by);
 
     __pipeline_commit();
 
@@ -154,8 +161,8 @@ __global__ void matmul_double_buffer_kernel(const float *A, const float *B, floa
 
     // Main Loop
     // 因为第一批读取已经在上面提交了，所以k的循环少一次
-    for (int k = 0; k < K - BK; k += BK) {
-        load_tile_async(A, B, Ads, Bds, M, N, K, write_stage, k + BK, tx, ty, bx, by);
+    for (int k = 0; k < K - DEPTH; k += DEPTH) {
+        load_tile_async<BS, DEPTH, TT>(A, B, Ads, Bds, M, N, K, write_stage, k + DEPTH, tx, ty, bx, by);
 
         __pipeline_commit();
 
@@ -164,18 +171,18 @@ __global__ void matmul_double_buffer_kernel(const float *A, const float *B, floa
         __syncthreads();
 
         #pragma unroll
-        for (int k_step = 0; k_step < BK; ++k_step) {
+        for (int k_step = 0; k_step < DEPTH; ++k_step) {
             #pragma unroll
-            for (int i = 0; i < THREAD_TILE; ++i) {
-                reg_a[i] = Ads[read_stage][ty * THREAD_TILE + i][k_step];
+            for (int i = 0; i < TT; ++i) {
+                reg_a[i] = Ads[read_stage][ty * TT + i][k_step];
             }
             #pragma unroll
-            for (int j = 0; j < THREAD_TILE; ++j) {
-                reg_b[j] = Bds[read_stage][k_step][tx * THREAD_TILE + j];
+            for (int j = 0; j < TT; ++j) {
+                reg_b[j] = Bds[read_stage][k_step][tx * TT + j];
             }
             #pragma unroll
-            for (int i = 0; i < THREAD_TILE; ++i) {
-                for (int j = 0; j < THREAD_TILE; ++j) {
+            for (int i = 0; i < TT; ++i) {
+                for (int j = 0; j < TT; ++j) {
                     val[i][j] += reg_a[i] * reg_b[j];
                 }
             }
@@ -194,31 +201,31 @@ __global__ void matmul_double_buffer_kernel(const float *A, const float *B, floa
     __syncthreads();
 
     #pragma unroll
-    for (int k_step = 0; k_step < BK; ++k_step) {
+    for (int k_step = 0; k_step < DEPTH; ++k_step) {
         #pragma unroll
-        for (int i = 0; i < THREAD_TILE; ++i) {
-            reg_a[i] = Ads[read_stage][ty * THREAD_TILE + i][k_step];
+        for (int i = 0; i < TT; ++i) {
+            reg_a[i] = Ads[read_stage][ty * TT + i][k_step];
         }
         #pragma unroll
-        for (int j = 0; j < THREAD_TILE; ++j) {
-            reg_b[j] = Bds[read_stage][k_step][tx * THREAD_TILE + j];
+        for (int j = 0; j < TT; ++j) {
+            reg_b[j] = Bds[read_stage][k_step][tx * TT + j];
         }
         #pragma unroll
-        for (int i = 0; i < THREAD_TILE; ++i) {
-            for (int j = 0; j < THREAD_TILE; ++j) {
+        for (int i = 0; i < TT; ++i) {
+            for (int j = 0; j < TT; ++j) {
                 val[i][j] += reg_a[i] * reg_b[j];
             }
         }
     }
 
     // Write Back
-    int global_c_row = by * BLOCK_SIZE + ty * THREAD_TILE;
-    int global_c_col = bx * BLOCK_SIZE + tx * THREAD_TILE;
+    int global_c_row = by * BS + ty * TT;
+    int global_c_col = bx * BS + tx * TT;
 
     #pragma unroll
-    for (int i = 0; i < THREAD_TILE; ++i) {
+    for (int i = 0; i < TT; ++i) {
         #pragma unroll
-        for (int j = 0; j < THREAD_TILE; ++j) {
+        for (int j = 0; j < TT; ++j) {
             int current_row = global_c_row + i;
             int current_col = global_c_col + j;
             if (current_row < M && current_col < N) {
@@ -394,15 +401,23 @@ void launch_thread_tiling(const float* A, const float* B, float* C, int M, int N
     matmul_thread_tiling_kernel<<<grid, block>>>(A, B, C, M, N, K);
 }
 
-// Launcher for Double Buffering
+// Compile-time variants retain the same loading and double-buffer algorithm.
+// BS是一个Block负责的范围（block_size)，depth是每次读取到shared里面矩阵的深度（读取一个BS*DEPTH的矩阵），TT是一个thread负责的计算范围
+template<int BS, int DEPTH, int TT>
 void launch_double_buffer(const float* A, const float* B, float* C, int M, int N, int K) {
-    dim3 block(BLOCK_SIZE / THREAD_TILE, BLOCK_SIZE / THREAD_TILE);
-    dim3 grid((N + BLOCK_SIZE - 1) / BLOCK_SIZE, (M + BLOCK_SIZE - 1) / BLOCK_SIZE);
-    
-    // Ampere 架构 kernel 必须保证 Shared Memory 大小够用
-    // 2 * 128 * 8 * 4 bytes * 2 (Ads+Bds) = 16KB
-    // 默认配置足够，不需要 cudaFuncSetAttribute
-    matmul_double_buffer_kernel<<<grid, block>>>(A, B, C, M, N, K);
+    static_assert(BS > 0 && DEPTH > 0 && TT > 0, "Tile sizes must be positive");
+    static_assert(BS % TT == 0, "Thread tiles must cover the block exactly");
+    static_assert(BS % 4 == 0 && DEPTH % 4 == 0, "float4 loads require multiples of four");
+    static_assert(4 * (BS / TT) * (BS / TT) == BS * DEPTH,
+                  "Each thread must load exactly one float4 per input tile");
+    static_assert((BS / TT) * (BS / TT) <= 1024, "Too many threads per block");
+    static_assert(128 % BS == 0 && 128 % DEPTH == 0,
+                  "Tile sizes must divide the benchmark's 128-element padding");
+    static_assert(16 * BS * DEPTH <= 48 * 1024,
+                  "Variants use the default shared-memory limit");
+    dim3 block(BS / TT, BS / TT);
+    dim3 grid((N + BS - 1) / BS, (M + BS - 1) / BS);
+    matmul_double_buffer_kernel<BS, DEPTH, TT><<<grid, block>>>(A, B, C, M, N, K);
 }
 
 void launch_double_buffer_wmma(const float* A, const float* B, float* C, int M, int N, int K) {
@@ -427,15 +442,15 @@ void launch_cublas(cublasHandle_t handle, const float *A, const float *B, float 
 std::vector<KernelInfo> get_kernels() {
     std::vector<KernelInfo> kernels;
     
-    // 在这里添加你想要测试的 Kernel
-    kernels.push_back({launch_naive,      "00_Naive"});
-    kernels.push_back({launch_shared_mem, "01_Shared_Mem"});
+    // Keep the complete optimization ladder visible to the benchmark CLI.
+    kernels.push_back({launch_naive, "00_Naive"});
+    kernels.push_back({launch_shared_mem, "01_Shared_Memory"});
     kernels.push_back({launch_thread_tiling, "02_Thread_Tiling"});
-    kernels.push_back({launch_double_buffer, "03_Double_Buffer"});
+    kernels.push_back({launch_double_buffer<128, 8, 8>, "DB_BS128_BK8_TT8"});
+    kernels.push_back({launch_double_buffer<64, 16, 4>, "DB_BS64_BK16_TT4"});
+    kernels.push_back({launch_double_buffer<64, 4, 8>, "DB_BS64_BK4_TT8"});
+    kernels.push_back({launch_double_buffer<32, 8, 4>, "DB_BS32_BK8_TT4"});
     kernels.push_back({launch_double_buffer_wmma, "04_TensorCore_WMMA"});
-
-    
-    // 未来你可以加：
     // kernels.push_back({launch_register_tiling, "02_Reg_Tiling"});
     
     return kernels;
